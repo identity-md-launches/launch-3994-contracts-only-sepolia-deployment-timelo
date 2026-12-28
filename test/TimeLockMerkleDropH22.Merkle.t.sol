@@ -48,8 +48,16 @@ contract TimeLockMerkleDropH22MerkleTest is DropFixture {
             vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
             vm.prank(_account(i));
             drop.claim(i, leaves[i], proof);
+
+            // the leaf is spent: it records nothing under an index nobody has claimed
+            assertTrue(drop.isLeafClaimed(leaves[i]));
+            vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+            vm.prank(_account(i));
+            drop.claim(LEAF_COUNT + i, leaves[i], proof);
         }
-        assertFalse(drop.isClaimed(LEAF_COUNT));
+        for (uint256 i = LEAF_COUNT; i < 2 * LEAF_COUNT; ++i) {
+            assertFalse(drop.isClaimed(i));
+        }
     }
 
     function test_realProofRespectsTheClock() public {
@@ -117,14 +125,19 @@ contract TimeLockMerkleDropH22MerkleTest is DropFixture {
         vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
         drop.claim(2, ROOT, new bytes32[](0));
 
+        // and this tree's own root, which anyone can read, is not a claim either
+        bytes32 ownRoot = drop.MERKLE_ROOT();
+        vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+        drop.claim(2, ownRoot, new bytes32[](0));
+
         assertFalse(drop.isClaimed(2));
         drop.claim(2, leaves[2], proof);
         assertTrue(drop.isClaimed(2));
     }
 
-    /// @dev Documents the interface as specified: the contract checks that a leaf is in the tree, not
-    /// which index or caller it belongs to. Binding those is the job of whoever reads the records (README).
-    function test_leafIsNotBoundToIndexOrCaller() public {
+    /// @dev A (leaf, proof) pair is public once it has been in a transaction. It must not record a second
+    /// claim, for its holder or for anyone who copied it, under any index.
+    function test_publishedLeafCannotBeReplayed() public {
         vm.warp(UNLOCK_AT);
         bytes32[] memory proof = _treeProof(leaves, 6);
 
@@ -132,19 +145,84 @@ contract TimeLockMerkleDropH22MerkleTest is DropFixture {
         drop.claim(6, leaves[6], proof);
 
         address stranger = makeAddr("stranger");
-        vm.prank(stranger);
-        drop.claim(1000, leaves[6], proof);
+        uint256[4] memory targets = [uint256(2), 1000, 1 << 255, type(uint256).max];
+        for (uint256 i; i < targets.length; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+            vm.prank(stranger);
+            drop.claim(targets[i], leaves[6], proof);
+            assertFalse(drop.isClaimed(targets[i]));
+        }
 
-        (address claimant, bytes32 leaf,) = drop.claimRecord(1000);
-        assertEq(claimant, stranger);
-        assertEq(leaf, leaves[6]);
+        // participant 2, whose index was aimed at, claims it with their own leaf
+        vm.prank(_account(2));
+        drop.claim(2, leaves[2], _treeProof(leaves, 2));
+        (address claimant, bytes32 leaf,) = drop.claimRecord(2);
+        assertEq(claimant, _account(2));
+        assertEq(leaf, leaves[2]);
+    }
 
-        // and, as with any OpenZeppelin MerkleProof tree, the root itself verifies with an empty proof
-        assertTrue(drop.verifyLeaf(drop.MERKLE_ROOT(), new bytes32[](0)));
+    /// @dev A tree of one leaf has that leaf as its root, and the only proof for it is the empty one, which
+    /// `claim` refuses. Such a tree gates nothing (its leaf is the public root), so the drop needs a tree of
+    /// at least two leaves (README, "Assumptions").
+    function test_singleLeafTreeHasNoClaim() public {
+        bytes32[] memory single = _leaves(1);
+        TimeLockMerkleDropH22 lone = _cloneWithRoot(_treeRoot(single), "drop with a one-leaf tree");
+        assertEq(lone.MERKLE_ROOT(), single[0]);
+        assertTrue(lone.verifyLeaf(single[0], new bytes32[](0)));
+
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+        vm.prank(_account(0));
+        lone.claim(0, single[0], new bytes32[](0));
+        assertFalse(lone.isClaimed(0));
+    }
+
+    /// @dev Pins down what the contract still does not do, so nobody mistakes it for something stronger.
+    /// It cannot derive a leaf from the index and the caller, because it does not know how the requester's
+    /// leaves are encoded (README, "What a claim record does and does not prove"). So:
+    ///   - a leaf that has not been spent yet claims for whoever presents it first, under any free index;
+    ///   - an interior node of the tree, with the upper part of a published proof, verifies like a leaf.
+    /// Each of those values is spent by its first claim like any leaf.
+    function test_whatTheContractStillCannotBind() public {
+        vm.warp(UNLOCK_AT);
+        address copier = makeAddr("copier");
+
+        // participant 6's pending claim is copied and lands first: the copier holds index 6 and the leaf
+        bytes32[] memory proof6 = _treeProof(leaves, 6);
+        vm.prank(copier);
+        drop.claim(6, leaves[6], proof6);
+        vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+        vm.prank(_account(6));
+        drop.claim(6, leaves[6], proof6);
+        vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+        vm.prank(_account(6));
+        drop.claim(4242, leaves[6], proof6);
+        (address claimant,,) = drop.claimRecord(6);
+        assertEq(claimant, copier);
+
+        // the parent of leaves 0 and 1, with the rest of leaf 0's proof, is accepted once
+        bytes32[] memory proof0 = _treeProof(leaves, 0);
+        bytes32 parent = _hashPair(leaves[0], leaves[1]);
+        bytes32[] memory upper = new bytes32[](proof0.length - 1);
+        for (uint256 i; i < upper.length; ++i) {
+            upper[i] = proof0[i + 1];
+        }
+        vm.prank(copier);
+        drop.claim(1000, parent, upper);
+        assertTrue(drop.isClaimed(1000));
+        vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+        vm.prank(copier);
+        drop.claim(1001, parent, upper);
+
+        // neither stops participant 0 from claiming their own index with their own leaf
+        vm.prank(_account(0));
+        drop.claim(0, leaves[0], proof0);
+        (claimant,,) = drop.claimRecord(0);
+        assertEq(claimant, _account(0));
     }
 
     function testFuzz_anyTreeAnyLeaf(uint256 countSeed, uint256 positionSeed, uint256 timeSeed, uint256 index) public {
-        uint256 count = bound(countSeed, 1, 40);
+        uint256 count = bound(countSeed, 2, 40);
         uint256 position = bound(positionSeed, 0, count - 1);
         uint256 timestamp = bound(timeSeed, UNLOCK_AT, EXPIRES_AT - 1);
 
@@ -162,6 +240,12 @@ contract TimeLockMerkleDropH22MerkleTest is DropFixture {
         assertEq(claimant, _account(position));
         assertEq(leaf, tree[position]);
         assertEq(claimedAt, timestamp);
+
+        // the leaf is spent: it records nothing under another index, for anyone
+        uint256 other = index == type(uint256).max ? 0 : index + 1;
+        vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+        fuzzed.claim(other, tree[position], proof);
+        assertFalse(fuzzed.isClaimed(other));
 
         // a leaf from outside the tree fails with the same proof
         bytes32 outsider = keccak256(bytes.concat(keccak256(abi.encode(count, _account(count)))));

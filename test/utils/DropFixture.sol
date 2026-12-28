@@ -13,10 +13,9 @@ abstract contract DropFixture is Test {
     bytes32 internal constant ROOT = 0x8070c0dfd46d59574bc398927a87ba039048cf3c9df79f4aba694330a20e5fc7;
     address internal constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
 
-    /// @dev The one (leaf, proof) pair that verifies against the baked-in root without knowing the tree:
-    /// the root itself with an empty proof, which is how OpenZeppelin's `MerkleProof.verify` treats a
-    /// single-node tree. The tests of the deployed bytecode's clock and bookkeeping use it; real
-    /// multi-level proofs are exercised in `TimeLockMerkleDropH22.Merkle.t.sol`.
+    /// @dev An empty proof. With it OpenZeppelin's `MerkleProof.verify` accepts exactly the root itself as
+    /// the leaf, which needs no knowledge of the tree, so `claim` refuses every empty proof. Tests in which
+    /// a claim has to succeed run on `_cloneWithRoot` with a tree built here.
     function _noProof() internal pure returns (bytes32[] memory) {
         return new bytes32[](0);
     }

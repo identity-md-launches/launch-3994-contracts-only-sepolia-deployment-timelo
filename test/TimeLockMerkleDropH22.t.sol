@@ -32,9 +32,16 @@ contract ReentrantOwner {
 /// @dev A recipient that cannot take ETH.
 contract RejectingRecipient {}
 
-/// @notice The contract as it ships, with its baked-in root.
+/// @notice The contract as it ships (`drop`), and, for every test in which a claim has to succeed, its
+/// runtime bytecode with only the root swapped for a tree built here (`treeDrop`): the leaves behind the
+/// production root are not in this repository, and nothing can be claimed from the root alone.
 contract TimeLockMerkleDropH22Test is DropFixture {
+    uint256 internal constant LEAF_COUNT = 8;
+
     TimeLockMerkleDropH22 internal drop;
+    TimeLockMerkleDropH22 internal treeDrop;
+    bytes32[] internal leaves;
+    uint256 internal nextLeaf;
 
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
@@ -42,11 +49,18 @@ contract TimeLockMerkleDropH22Test is DropFixture {
 
     function setUp() public {
         drop = new TimeLockMerkleDropH22();
+        leaves = _leaves(LEAF_COUNT);
+        treeDrop = _cloneWithRoot(_treeRoot(leaves), "drop with test root");
     }
 
-    function _claim(address who, uint256 index) internal {
+    /// @dev Claims `index` on the test tree with the next unused leaf and its proof; returns that leaf.
+    /// The n-th call in a test uses `leaves[n - 1]`.
+    function _claim(address who, uint256 index) internal returns (bytes32 leaf) {
+        uint256 position = nextLeaf++;
+        leaf = leaves[position];
+        bytes32[] memory proof = _treeProof(leaves, position);
         vm.prank(who);
-        drop.claim(index, ROOT, _noProof());
+        treeDrop.claim(index, leaf, proof);
     }
 
     // ------------------------------------------------------------ constants and views
@@ -128,6 +142,12 @@ contract TimeLockMerkleDropH22Test is DropFixture {
     function test_claimRevertsOneSecondBeforeUnlock() public {
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH22.NotYetUnlocked.selector);
+        _claim(alice, 0);
+        assertFalse(treeDrop.isClaimed(0));
+        assertFalse(treeDrop.isLeafClaimed(leaves[0]));
+
+        // the shipped contract answers with the clock too, whatever is presented
+        vm.expectRevert(TimeLockMerkleDropH22.NotYetUnlocked.selector);
         vm.prank(alice);
         drop.claim(0, ROOT, _noProof());
         assertFalse(drop.isClaimed(0));
@@ -135,32 +155,39 @@ contract TimeLockMerkleDropH22Test is DropFixture {
 
     function test_claimSucceedsAtUnlock() public {
         vm.warp(UNLOCK_AT);
-        vm.expectEmit(true, true, true, true, address(drop));
-        emit TimeLockMerkleDropH22.DropClaimed(22, 5, alice, ROOT, uint64(UNLOCK_AT));
+        vm.expectEmit(true, true, true, true, address(treeDrop));
+        emit TimeLockMerkleDropH22.DropClaimed(22, 5, alice, leaves[0], uint64(UNLOCK_AT));
         _claim(alice, 5);
 
-        assertTrue(drop.isClaimed(5));
-        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(5);
+        assertTrue(treeDrop.isClaimed(5));
+        assertTrue(treeDrop.isLeafClaimed(leaves[0]));
+        (address claimant, bytes32 leaf, uint64 claimedAt) = treeDrop.claimRecord(5);
         assertEq(claimant, alice);
-        assertEq(leaf, ROOT);
+        assertEq(leaf, leaves[0]);
         assertEq(claimedAt, UNLOCK_AT);
     }
 
     function test_claimSucceedsInTheLastSecond() public {
         vm.warp(EXPIRES_AT - 1);
-        vm.expectEmit(true, true, true, true, address(drop));
-        emit TimeLockMerkleDropH22.DropClaimed(22, 9, bob, ROOT, uint64(EXPIRES_AT - 1));
+        vm.expectEmit(true, true, true, true, address(treeDrop));
+        emit TimeLockMerkleDropH22.DropClaimed(22, 9, bob, leaves[0], uint64(EXPIRES_AT - 1));
         _claim(bob, 9);
 
-        assertTrue(drop.isClaimed(9));
-        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(9);
+        assertTrue(treeDrop.isClaimed(9));
+        assertTrue(treeDrop.isLeafClaimed(leaves[0]));
+        (address claimant, bytes32 leaf, uint64 claimedAt) = treeDrop.claimRecord(9);
         assertEq(claimant, bob);
-        assertEq(leaf, ROOT);
+        assertEq(leaf, leaves[0]);
         assertEq(claimedAt, EXPIRES_AT - 1);
     }
 
     function test_claimRevertsAtExpiry() public {
         vm.warp(EXPIRES_AT);
+        vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
+        _claim(alice, 0);
+        assertFalse(treeDrop.isClaimed(0));
+        assertFalse(treeDrop.isLeafClaimed(leaves[0]));
+
         vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
         vm.prank(alice);
         drop.claim(0, ROOT, _noProof());
@@ -170,24 +197,30 @@ contract TimeLockMerkleDropH22Test is DropFixture {
     function test_claimRevertsLongAfterExpiry() public {
         vm.warp(EXPIRES_AT + 3650 days);
         vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
+        _claim(alice, 0);
+        vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
         drop.claim(0, ROOT, _noProof());
     }
 
     function test_clockIsCheckedBeforeProofAndDuplicate() public {
-        bytes32[] memory proof = _noProof();
+        bytes32[] memory proof = _treeProof(leaves, 0);
 
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH22.NotYetUnlocked.selector);
-        drop.claim(0, keccak256("bad leaf"), proof);
+        treeDrop.claim(0, keccak256("bad leaf"), proof);
+        vm.expectRevert(TimeLockMerkleDropH22.NotYetUnlocked.selector);
+        treeDrop.claim(0, leaves[0], _noProof());
 
         vm.warp(UNLOCK_AT);
         _claim(alice, 0);
 
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
-        drop.claim(0, ROOT, proof); // already claimed, but the clock answers first
+        treeDrop.claim(0, leaves[0], proof); // index and leaf already claimed, but the clock answers first
         vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
-        drop.claim(1, keccak256("bad leaf"), proof);
+        treeDrop.claim(1, keccak256("bad leaf"), proof);
+        vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
+        treeDrop.claim(1, leaves[1], _noProof());
     }
 
     function testFuzz_claimOutcomeFollowsTheClock(uint256 timestamp, uint256 index) public {
@@ -198,7 +231,9 @@ contract TimeLockMerkleDropH22Test is DropFixture {
             vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
         }
         _claim(alice, index);
-        assertEq(drop.isClaimed(index), timestamp >= UNLOCK_AT && timestamp < EXPIRES_AT);
+        bool open = timestamp >= UNLOCK_AT && timestamp < EXPIRES_AT;
+        assertEq(treeDrop.isClaimed(index), open);
+        assertEq(treeDrop.isLeafClaimed(leaves[0]), open);
     }
 
     /// @dev The same property, with the timestamps concentrated around both edges of the window.
@@ -213,8 +248,8 @@ contract TimeLockMerkleDropH22Test is DropFixture {
             vm.expectRevert(TimeLockMerkleDropH22.DropExpired.selector);
         }
         _claim(alice, index);
-        assertEq(drop.isClaimed(index), open);
-        (address claimant,, uint64 claimedAt) = drop.claimRecord(index);
+        assertEq(treeDrop.isClaimed(index), open);
+        (address claimant,, uint64 claimedAt) = treeDrop.claimRecord(index);
         assertEq(claimant, open ? alice : address(0));
         assertEq(claimedAt, open ? timestamp : 0);
     }
@@ -222,12 +257,12 @@ contract TimeLockMerkleDropH22Test is DropFixture {
     function testFuzz_claimAnywhereInTheWindowRecordsTheSecond(uint256 seed, uint256 index, address who) public {
         uint256 timestamp = bound(seed, UNLOCK_AT, EXPIRES_AT - 1);
         vm.warp(timestamp);
-        vm.expectEmit(true, true, true, true, address(drop));
-        emit TimeLockMerkleDropH22.DropClaimed(22, index, who, ROOT, uint64(timestamp));
+        vm.expectEmit(true, true, true, true, address(treeDrop));
+        emit TimeLockMerkleDropH22.DropClaimed(22, index, who, leaves[0], uint64(timestamp));
         _claim(who, index);
-        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
+        (address claimant, bytes32 leaf, uint64 claimedAt) = treeDrop.claimRecord(index);
         assertEq(claimant, who);
-        assertEq(leaf, ROOT);
+        assertEq(leaf, leaves[0]);
         assertEq(claimedAt, timestamp);
     }
 
@@ -236,24 +271,35 @@ contract TimeLockMerkleDropH22Test is DropFixture {
     function test_duplicateClaimReverts() public {
         vm.warp(UNLOCK_AT);
         _claim(alice, 3);
+        bytes32[] memory proof0 = _treeProof(leaves, 0);
+        bytes32[] memory proof1 = _treeProof(leaves, 1);
 
+        // the same claim again
         vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
         vm.prank(alice);
-        drop.claim(3, ROOT, _noProof());
+        treeDrop.claim(3, leaves[0], proof0);
 
+        // the same index with a leaf nobody has used, from someone else, in the last second
         vm.warp(EXPIRES_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
         vm.prank(bob);
-        drop.claim(3, ROOT, _noProof());
+        treeDrop.claim(3, leaves[1], proof1);
 
         // A duplicate is refused before the proof is looked at.
         vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
         vm.prank(bob);
-        drop.claim(3, keccak256("bad leaf"), _noProof());
+        treeDrop.claim(3, keccak256("bad leaf"), _noProof());
 
-        (address claimant,, uint64 claimedAt) = drop.claimRecord(3);
+        (address claimant, bytes32 leaf, uint64 claimedAt) = treeDrop.claimRecord(3);
         assertEq(claimant, alice, "first claim stands");
+        assertEq(leaf, leaves[0], "first leaf stands");
         assertEq(claimedAt, UNLOCK_AT, "first claim time stands");
+
+        // a refused claim spends nothing: bob's leaf still claims a free index
+        assertFalse(treeDrop.isLeafClaimed(leaves[1]));
+        vm.prank(bob);
+        treeDrop.claim(4, leaves[1], proof1);
+        assertTrue(treeDrop.isClaimed(4));
     }
 
     function test_bitmapPacks256IndexesPerWord() public {
@@ -265,24 +311,32 @@ contract TimeLockMerkleDropH22Test is DropFixture {
         _claim(alice, 513);
 
         // _claimedBitMap is storage slot 0: word n lives at keccak256(abi.encode(n, 0)).
-        assertEq(uint256(vm.load(address(drop), keccak256(abi.encode(uint256(0), uint256(0))))), (1 << 255) | 3);
-        assertEq(uint256(vm.load(address(drop), keccak256(abi.encode(uint256(1), uint256(0))))), 1);
-        assertEq(uint256(vm.load(address(drop), keccak256(abi.encode(uint256(2), uint256(0))))), 2);
+        address at = address(treeDrop);
+        assertEq(uint256(vm.load(at, keccak256(abi.encode(uint256(0), uint256(0))))), (1 << 255) | 3);
+        assertEq(uint256(vm.load(at, keccak256(abi.encode(uint256(1), uint256(0))))), 1);
+        assertEq(uint256(vm.load(at, keccak256(abi.encode(uint256(2), uint256(0))))), 2);
 
-        assertTrue(drop.isClaimed(0) && drop.isClaimed(1) && drop.isClaimed(255));
-        assertTrue(drop.isClaimed(256) && drop.isClaimed(513));
-        assertFalse(drop.isClaimed(2) || drop.isClaimed(254) || drop.isClaimed(257) || drop.isClaimed(512));
+        assertTrue(treeDrop.isClaimed(0) && treeDrop.isClaimed(1) && treeDrop.isClaimed(255));
+        assertTrue(treeDrop.isClaimed(256) && treeDrop.isClaimed(513));
+        assertFalse(treeDrop.isClaimed(2) || treeDrop.isClaimed(254));
+        assertFalse(treeDrop.isClaimed(257) || treeDrop.isClaimed(512));
+
+        // _leafClaimed is storage slot 2: one flag per spent leaf, none for the others.
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            assertEq(uint256(vm.load(at, keccak256(abi.encode(leaves[i], uint256(2))))), i < 5 ? 1 : 0);
+            assertEq(treeDrop.isLeafClaimed(leaves[i]), i < 5);
+        }
     }
 
     function test_extremeIndexesClaimIndependently() public {
         vm.warp(UNLOCK_AT);
         _claim(alice, type(uint256).max);
-        assertTrue(drop.isClaimed(type(uint256).max));
-        assertFalse(drop.isClaimed(type(uint256).max - 1));
-        assertFalse(drop.isClaimed(type(uint256).max - 256));
-        assertFalse(drop.isClaimed(0));
+        assertTrue(treeDrop.isClaimed(type(uint256).max));
+        assertFalse(treeDrop.isClaimed(type(uint256).max - 1));
+        assertFalse(treeDrop.isClaimed(type(uint256).max - 256));
+        assertFalse(treeDrop.isClaimed(0));
         _claim(bob, type(uint256).max - 1);
-        (address claimant,,) = drop.claimRecord(type(uint256).max);
+        (address claimant,,) = treeDrop.claimRecord(type(uint256).max);
         assertEq(claimant, alice);
     }
 
@@ -290,19 +344,100 @@ contract TimeLockMerkleDropH22Test is DropFixture {
         vm.assume(index != other);
         vm.warp(UNLOCK_AT);
         _claim(alice, index);
-        assertTrue(drop.isClaimed(index));
-        assertFalse(drop.isClaimed(other));
+        assertTrue(treeDrop.isClaimed(index));
+        assertFalse(treeDrop.isClaimed(other));
+        assertTrue(treeDrop.isLeafClaimed(leaves[0]));
+        assertFalse(treeDrop.isLeafClaimed(leaves[1]));
 
         _claim(bob, other);
-        (address first,,) = drop.claimRecord(index);
-        (address second,,) = drop.claimRecord(other);
+        (address first, bytes32 firstLeaf,) = treeDrop.claimRecord(index);
+        (address second, bytes32 secondLeaf,) = treeDrop.claimRecord(other);
         assertEq(first, alice);
+        assertEq(firstLeaf, leaves[0]);
         assertEq(second, bob);
+        assertEq(secondLeaf, leaves[1]);
 
         vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
-        drop.claim(index, ROOT, _noProof());
+        _claim(alice, index);
         vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
-        drop.claim(other, ROOT, _noProof());
+        _claim(alice, other);
+    }
+
+    // ------------------------------------------------------------ claim: one claim per leaf
+
+    function test_spentLeafCannotBeClaimedUnderAnotherIndex() public {
+        vm.warp(UNLOCK_AT);
+        _claim(alice, 0);
+        bytes32[] memory proof0 = _treeProof(leaves, 0);
+        assertTrue(treeDrop.verifyLeaf(leaves[0], proof0), "the pair still verifies");
+
+        // someone who copied (leaf, proof) from alice's transaction tries every other kind of index
+        uint256[5] memory targets = [uint256(1), 2, 1000, 1 << 255, type(uint256).max];
+        for (uint256 i; i < targets.length; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+            vm.prank(bob);
+            treeDrop.claim(targets[i], leaves[0], proof0);
+            assertFalse(treeDrop.isClaimed(targets[i]));
+            (address claimant, bytes32 leaf, uint64 claimedAt) = treeDrop.claimRecord(targets[i]);
+            assertEq(claimant, address(0));
+            assertEq(leaf, bytes32(0));
+            assertEq(claimedAt, 0);
+        }
+
+        // alice cannot stretch her own leaf over a second index either, now or in the last second
+        vm.warp(EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+        vm.prank(alice);
+        treeDrop.claim(1, leaves[0], proof0);
+
+        // the participant whose index was aimed at is not in the way of anything
+        vm.prank(bob);
+        treeDrop.claim(2, leaves[2], _treeProof(leaves, 2));
+        (address second,,) = treeDrop.claimRecord(2);
+        assertEq(second, bob);
+    }
+
+    function test_spentLeafIsRefusedBeforeTheProof() public {
+        vm.warp(UNLOCK_AT);
+        _claim(alice, 0);
+        bytes32[] memory junk = new bytes32[](1);
+        junk[0] = keccak256("junk");
+        vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+        treeDrop.claim(1, leaves[0], junk);
+        vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+        treeDrop.claim(1, leaves[0], _noProof());
+    }
+
+    function test_treeAllowsNoMoreRecordsThanLeaves() public {
+        vm.warp(UNLOCK_AT);
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            _claim(alice, i);
+        }
+        // every real leaf is spent: replaying any of them under fresh indexes records nothing
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            bytes32[] memory proof = _treeProof(leaves, i);
+            vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+            vm.prank(bob);
+            treeDrop.claim(LEAF_COUNT + i, leaves[i], proof);
+            assertFalse(treeDrop.isClaimed(LEAF_COUNT + i));
+        }
+    }
+
+    function testFuzz_leafClaimsExactlyOnce(uint256 positionSeed, uint256 index, uint256 other, address copier) public {
+        uint256 position = bound(positionSeed, 0, LEAF_COUNT - 1);
+        bytes32[] memory proof = _treeProof(leaves, position);
+        vm.warp(UNLOCK_AT);
+
+        vm.prank(_account(position));
+        treeDrop.claim(index, leaves[position], proof);
+        assertTrue(treeDrop.isLeafClaimed(leaves[position]));
+
+        vm.expectRevert(TimeLockMerkleDropH22.AlreadyClaimed.selector);
+        vm.prank(copier);
+        treeDrop.claim(other, leaves[position], proof);
+        assertEq(treeDrop.isClaimed(other), other == index);
+        (address claimant,,) = treeDrop.claimRecord(index);
+        assertEq(claimant, _account(position));
     }
 
     // ------------------------------------------------------------ claim: proofs against the real root
@@ -321,19 +456,70 @@ contract TimeLockMerkleDropH22Test is DropFixture {
         proof[1] = keccak256("b");
         vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
         drop.claim(0, ROOT, proof);
-
         assertFalse(drop.isClaimed(0), "a failed claim marks nothing");
-        _claim(alice, 0); // and does not block a later valid one
-        assertTrue(drop.isClaimed(0));
+        assertFalse(drop.isLeafClaimed(ROOT), "a failed claim spends nothing");
+
+        // on the test tree: a failed claim does not block a later valid one for the same index and leaf
+        vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+        treeDrop.claim(0, leaves[0], proof);
+        vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+        treeDrop.claim(0, leaves[0], _noProof());
+        assertFalse(treeDrop.isClaimed(0) || treeDrop.isLeafClaimed(leaves[0]));
+        _claim(alice, 0);
+        assertTrue(treeDrop.isClaimed(0));
+    }
+
+    /// @dev `MerkleProof.verify` is true for the root itself with an empty proof. The root is a public
+    /// constant, so that must not be a claim: it would let any address occupy any index.
+    function test_rootWithEmptyProofIsNotAClaim() public {
+        address stranger = makeAddr("stranger");
+        assertTrue(drop.verifyLeaf(ROOT, _noProof()), "the view is the plain OpenZeppelin check");
+
+        uint256[3] memory times = [UNLOCK_AT, UNLOCK_AT + 12 hours, EXPIRES_AT - 1];
+        for (uint256 t; t < times.length; ++t) {
+            vm.warp(times[t]);
+            for (uint256 index; index < 24; ++index) {
+                vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+                vm.prank(stranger);
+                drop.claim(index, ROOT, _noProof());
+                assertFalse(drop.isClaimed(index));
+            }
+            vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+            vm.prank(stranger);
+            drop.claim(type(uint256).max, ROOT, _noProof());
+        }
+        assertFalse(drop.isLeafClaimed(ROOT));
+
+        // the same holds for the test tree and its own root
+        bytes32 testRoot = treeDrop.MERKLE_ROOT();
+        assertTrue(treeDrop.verifyLeaf(testRoot, _noProof()));
+        vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+        vm.prank(stranger);
+        treeDrop.claim(0, testRoot, _noProof());
+        assertFalse(treeDrop.isClaimed(0));
+    }
+
+    function testFuzz_emptyProofNeverClaims(uint256 seed, uint256 index, bytes32 leaf, address who) public {
+        vm.warp(bound(seed, UNLOCK_AT, EXPIRES_AT - 1));
+        vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+        vm.prank(who);
+        drop.claim(index, leaf, _noProof());
+        assertFalse(drop.isClaimed(index));
+
+        vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
+        vm.prank(who);
+        treeDrop.claim(index, leaf, _noProof());
+        assertFalse(treeDrop.isClaimed(index));
     }
 
     function testFuzz_arbitraryLeafAndProofAreRejected(uint256 index, bytes32 leaf, bytes32[] calldata proof) public {
-        vm.assume(MerkleProof.processProof(proof, leaf) != ROOT);
+        vm.assume(proof.length == 0 || MerkleProof.processProof(proof, leaf) != ROOT);
         vm.warp(UNLOCK_AT);
         vm.expectRevert(TimeLockMerkleDropH22.InvalidProof.selector);
         vm.prank(alice);
         drop.claim(index, leaf, proof);
         assertFalse(drop.isClaimed(index));
+        assertFalse(drop.isLeafClaimed(leaf));
     }
 
     // ------------------------------------------------------------ ETH and sweepAfterExpiry
@@ -346,15 +532,21 @@ contract TimeLockMerkleDropH22Test is DropFixture {
         (bool ok,) = address(drop).call{value: 2 ether}("");
         assertTrue(ok);
 
+        // a claim moves no ETH, in or out
+        vm.deal(address(treeDrop), 2 ether);
         vm.warp(UNLOCK_AT);
         _claim(bob, 0);
-        assertEq(address(drop).balance, 2 ether);
+        assertEq(address(treeDrop).balance, 2 ether);
         assertEq(bob.balance, 0);
 
         // claim is not payable and there is no fallback for unknown calls
+        bytes memory validClaim = abi.encodeCall(treeDrop.claim, (1, leaves[1], _treeProof(leaves, 1)));
         vm.prank(alice);
-        (ok,) = address(drop).call{value: 1 ether}(abi.encodeCall(drop.claim, (1, ROOT, _noProof())));
+        (ok,) = address(treeDrop).call{value: 1 ether}(validClaim);
         assertFalse(ok, "claim takes no ETH");
+        vm.prank(alice);
+        (ok,) = address(treeDrop).call(validClaim);
+        assertTrue(ok, "the same claim without ETH is fine");
         (ok,) = address(drop).call(abi.encodeWithSignature("pause()"));
         assertFalse(ok, "no pause");
         (ok,) = address(drop).call(abi.encodeWithSignature("transferOwnership(address)", alice));
@@ -410,6 +602,23 @@ contract TimeLockMerkleDropH22Test is DropFixture {
         vm.prank(OWNER);
         drop.sweepAfterExpiry(payable(address(0)));
         assertEq(address(drop).balance, 1 ether);
+    }
+
+    /// @dev A sweep to the vault itself would land in its own `receive`, report success and move nothing.
+    function test_sweepRefusesTheVaultItself() public {
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT);
+        vm.recordLogs();
+        vm.expectRevert(TimeLockMerkleDropH22.SelfRecipient.selector);
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(address(drop)));
+        assertEq(vm.getRecordedLogs().length, 0, "no sweep is reported");
+        assertEq(address(drop).balance, 1 ether);
+
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(treasury);
+        assertEq(treasury.balance, 1 ether);
+        assertEq(address(drop).balance, 0);
     }
 
     function test_sweepRevertsWhenRecipientRefusesAndCanBeRetried() public {

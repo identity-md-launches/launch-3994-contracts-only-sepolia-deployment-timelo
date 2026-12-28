@@ -9,8 +9,9 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// "Hour 22 - Rolling Horizon: 24 Hourly Windows Across a 47-Hour Arc".
 ///
 /// A non-token, time-locked Merkle claim vault. A claim records, for one index, who presented a leaf and
-/// proof that verify against `MERKLE_ROOT` while the window `[UNLOCK_AT, EXPIRES_AT)` was open. Nothing is
-/// minted and nothing is paid out by a claim; there is no protocol token and there are no fees.
+/// a non-empty proof that verify against `MERKLE_ROOT` while the window `[UNLOCK_AT, EXPIRES_AT)` was open.
+/// Each index and each leaf can be claimed once. Nothing is minted and nothing is paid out by a claim;
+/// there is no protocol token and there are no fees.
 ///
 /// The contract is not pausable and not upgradeable. Every parameter is a compile-time constant, the
 /// constructor takes no arguments and never reads `block.timestamp`, so it cannot revert on the clock.
@@ -47,6 +48,9 @@ contract TimeLockMerkleDropH22 is ReentrancyGuard {
     /// @dev Claim details by index. Written once, when the index's bit is set.
     mapping(uint256 index => ClaimRecord record) private _claimRecords;
 
+    /// @dev Leaves that already have a claim. A leaf is spent by its first claim, whatever the index.
+    mapping(bytes32 leaf => bool claimed) private _leafClaimed;
+
     /// @notice A claim was recorded for `index`.
     event DropClaimed(
         uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt
@@ -62,9 +66,9 @@ contract TimeLockMerkleDropH22 is ReentrancyGuard {
     error NotYetUnlocked();
     /// @notice `claim` was called at or after `EXPIRES_AT`.
     error DropExpired();
-    /// @notice `claim` was called for an index that already has a claim.
+    /// @notice `claim` was called for an index that already has a claim, or with a leaf that already has one.
     error AlreadyClaimed();
-    /// @notice The leaf and proof do not verify against `MERKLE_ROOT`.
+    /// @notice The proof is empty, or the leaf and proof do not verify against `MERKLE_ROOT`.
     error InvalidProof();
     /// @notice `sweepAfterExpiry` was called by an address other than `OWNER`.
     error NotOwner();
@@ -72,6 +76,8 @@ contract TimeLockMerkleDropH22 is ReentrancyGuard {
     error NotYetExpired();
     /// @notice `sweepAfterExpiry` was given the zero address as recipient.
     error ZeroRecipient();
+    /// @notice `sweepAfterExpiry` was given the vault itself as recipient, which would move nothing.
+    error SelfRecipient();
     /// @notice The recipient of `sweepAfterExpiry` refused the ETH.
     error SweepFailed();
 
@@ -81,12 +87,19 @@ contract TimeLockMerkleDropH22 is ReentrancyGuard {
     }
 
     /// @notice Records a claim for `index` by the caller.
-    /// @dev Checks run in this order: clock, duplicate, proof. The leaf is whatever the caller presents;
-    /// the contract checks only that it verifies against `MERKLE_ROOT` and does not bind it to `index` or
-    /// to the caller (see the README for what that means for whoever builds the tree).
+    /// @dev Checks run in this order: clock, duplicate (index, then leaf), proof.
+    ///
+    /// An empty proof is refused: with one, `MerkleProof.verify` accepts exactly `leaf == MERKLE_ROOT`, a
+    /// public constant, which would let anyone claim without knowing the tree. The tree must therefore
+    /// have at least two leaves. A leaf is spent by its first claim, so a published `(leaf, proof)` pair
+    /// cannot be recorded again under another index.
+    ///
+    /// The leaf is whatever the caller presents: the contract does not know how the tree's leaves are
+    /// encoded and so cannot derive one from `index` and the caller (see the README for what remains
+    /// open because of that).
     /// @param index The claim slot to mark. Each index can be claimed once.
-    /// @param leaf The Merkle leaf being proven.
-    /// @param proof Sibling hashes from the leaf up to the root.
+    /// @param leaf The Merkle leaf being proven. Each leaf can be claimed once.
+    /// @param proof Sibling hashes from the leaf up to the root. Must not be empty.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
@@ -95,13 +108,15 @@ contract TimeLockMerkleDropH22 is ReentrancyGuard {
         uint256 mask = uint256(1) << (index & 0xff);
         uint256 word = _claimedBitMap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
+        if (_leafClaimed[leaf]) revert AlreadyClaimed();
 
-        if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (proof.length == 0 || !MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         // block.timestamp < EXPIRES_AT here, so the cast cannot truncate.
         // forge-lint: disable-next-line(unsafe-typecast)
         uint64 claimedAt = uint64(block.timestamp);
         _claimedBitMap[wordIndex] = word | mask;
+        _leafClaimed[leaf] = true;
         _claimRecords[index] = ClaimRecord({claimant: msg.sender, claimedAt: claimedAt, leaf: leaf});
 
         // claim makes no external call: MerkleProof.verify is an internal library function.
@@ -111,11 +126,13 @@ contract TimeLockMerkleDropH22 is ReentrancyGuard {
 
     /// @notice Sends the vault's whole native ETH balance to `to`. Owner only, and only once
     /// `block.timestamp >= EXPIRES_AT`.
-    /// @param to Recipient of the balance. Must not be the zero address and must accept ETH.
+    /// @param to Recipient of the balance. Must not be the zero address or the vault itself, and must
+    /// accept ETH.
     function sweepAfterExpiry(address payable to) external nonReentrant {
         if (msg.sender != OWNER) revert NotOwner();
         if (block.timestamp < EXPIRES_AT) revert NotYetExpired();
         if (to == address(0)) revert ZeroRecipient();
+        if (to == address(this)) revert SelfRecipient();
 
         uint256 amount = address(this).balance;
         emit SweptAfterExpiry(to, amount);
@@ -149,6 +166,11 @@ contract TimeLockMerkleDropH22 is ReentrancyGuard {
         return _claimedBitMap[index >> 8] & (uint256(1) << (index & 0xff)) != 0;
     }
 
+    /// @notice Whether `leaf` has been spent by a claim, under any index.
+    function isLeafClaimed(bytes32 leaf) external view returns (bool) {
+        return _leafClaimed[leaf];
+    }
+
     /// @notice Who claimed `index`, with which leaf and when. All zero while the index is unclaimed.
     function claimRecord(uint256 index) external view returns (address claimant, bytes32 leaf, uint64 claimedAt) {
         ClaimRecord storage record = _claimRecords[index];
@@ -156,6 +178,8 @@ contract TimeLockMerkleDropH22 is ReentrancyGuard {
     }
 
     /// @notice Whether `leaf` and `proof` verify against `MERKLE_ROOT`. Ignores the clock and claim state.
+    /// @dev The plain OpenZeppelin check, so it is also true for `MERKLE_ROOT` with an empty proof, which
+    /// `claim` refuses. True here means "in the tree", not "claimable".
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) external pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
